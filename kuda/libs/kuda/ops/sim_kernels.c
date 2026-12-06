@@ -54,6 +54,17 @@ static void inv_gemm(const void *packed)
          INT(b, 32), INT(b, 36), INT(b, 40));
 }
 
+/* gemm_ex(alpha@0, A@8, lda@16, opA@20, B@24, ldb@32, opB@36,
+ *         beta@40, C@48, ldc@56, m@60, n@64, k@68) */
+static void inv_gemm_ex(const void *packed)
+{
+    const uint8_t *b = (const uint8_t *)packed;
+    gemm_ex(rdflt(b + 0), PTR(b, 8, const float *), INT(b, 16), INT(b, 20),
+            PTR(b, 24, const float *), INT(b, 32), INT(b, 36),
+            rdflt(b + 40), PTR(b, 48, float *), INT(b, 56),
+            INT(b, 60), INT(b, 64), INT(b, 68));
+}
+
 /* layernorm(x@0, gamma@8, beta@16, y@24, rows@32, cols@36, eps@40) */
 static void inv_layernorm(const void *packed)
 {
@@ -545,6 +556,7 @@ static void inv_argmax_f32(const void *packed)
 static const struct kuda_sim_kernel sim_kernels[] = {
     { "vec_add",   4, { 8, 8, 8, 4 },          inv_vec_add, 0 },
     { "gemm",      7, { 8, 8, 8, 8, 4, 4, 4 }, inv_gemm, 0 },
+    { "gemm_ex",  13, { 4, 8, 4, 4, 8, 4, 4, 4, 8, 4, 4, 4, 4 }, inv_gemm_ex, 0 },
     { "layernorm", 7, { 8, 8, 8, 8, 4, 4, 4 }, inv_layernorm, 0 },
     { "softmax",   4, { 8, 8, 4, 4 },          inv_softmax, 0 },
     { "gelu",      2, { 8, 4 },                inv_gelu, 0 },

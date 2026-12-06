@@ -68,6 +68,34 @@ int kuda_event_live(CUevent ev)
     return 0;
 }
 
+int kuda_graph_live(CUgraph g)
+{
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraph h = c->graphs; h; h = h->next)
+            if (h == g)
+                return 1;
+    return 0;
+}
+
+int kuda_graphnode_live(CUgraphNode n)
+{
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraph g = c->graphs; g; g = g->next)
+            for (CUgraphNode x = g->nodes; x; x = x->next)
+                if (x == n)
+                    return 1;
+    return 0;
+}
+
+int kuda_graphexec_live(CUgraphExec e)
+{
+    for (CUcontext c = kuda_ctx_list; c; c = c->next)
+        for (CUgraphExec x = c->graphexecs; x; x = x->next)
+            if (x == e)
+                return 1;
+    return 0;
+}
+
 CUresult kuda_check_ctx(CUcontext ctx)
 {
     return kuda_ctx_live(ctx) ? KUDA_SUCCESS : KUDA_ERROR_INVALID_CONTEXT;
@@ -232,6 +260,11 @@ CUresult kuCtxDestroy_v2(CUcontext ctx)
         kuda_event_destroy(ctx->events);
     while (ctx->streams)
         kuda_stream_destroy(ctx->streams);
+    /* Execs reference graphs, so tear the execs down before the graphs. */
+    while (ctx->graphexecs)
+        kuda_graphexec_destroy(ctx->graphexecs);
+    while (ctx->graphs)
+        kuda_graph_destroy(ctx->graphs);
     while (ctx->mods)
         kuda_module_destroy(ctx->mods);
     ctx->be->ctx_destroy(ctx);

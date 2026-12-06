@@ -11,6 +11,10 @@
 void vec_add(const float *a, const float *b, float *c, int n);
 void gemm(const float *A, const float *B, const float *bias, float *C,
           int M, int N, int K);
+/* General column-major GEMM (cuBLAS Sgemm contract): opA/opB 0=N,1=T. */
+void gemm_ex(float alpha, const float *A, int lda, int opA,
+             const float *B, int ldb, int opB,
+             float beta, float *C, int ldc, int m, int n, int k);
 void layernorm(const float *x, const float *gamma, const float *beta, float *y,
                int rows, int cols, float eps);
 void softmax(const float *x, float *y, int rows, int cols);

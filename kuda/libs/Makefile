@@ -1,4 +1,4 @@
-DIRS = kuda
+DIRS = kuda kublas
 
 .PHONY: all clean
 

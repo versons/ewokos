@@ -43,6 +43,19 @@
     } \
 } while (0)
 
+/* End-to-end integration seam: when the host build sets LLM_KUBLAS, route the
+ * FP32 projection GEMVs through libkublas (cuBLAS-compatible thin shell over
+ * the same gemm_ex kernel) instead of the dedicated gemv kernel, proving the
+ * library path is live inside the real engine.  Guarded by LLM_HOST so the
+ * EwokOS/target build never references libkublas (it is not linked there), and
+ * every failure falls back to the direct kernel launch so behavior is never
+ * worse than the default path. */
+#ifdef LLM_HOST
+#include <cublas_v2.h>
+static cublasHandle_t g_cublas;
+static int use_kublas;
+#endif
+
 /* ---------------- architecture dispatch ---------------- */
 
 enum { ROPE_PAIR = 0, ROPE_NEOX = 1 };
@@ -1051,6 +1064,20 @@ static void w_gemv(const weight *w, CUdeviceptr x, CUdeviceptr y, int N, int K)
     if (prof_on)
         prof_bytes[prof_cat] += (double)gguf_tensor_nbytes(w->ti);
     if (w->ti->type == GGML_TYPE_F32 || w->ti->type == GGML_TYPE_BF16) {
+#ifdef LLM_HOST
+        /* Real cublas call site: a row-major y[N]=W[N,K]x is the column-major
+         * gemv y = A^T x with A the same buffer viewed as K x N (lda=K), so
+         * trans=OP_T, m=N, n=K.  BF16 stays on the kernel (kublas is FP32). */
+        if (use_kublas && w->ti->type == GGML_TYPE_F32) {
+            float one = 1.0f, zero = 0.0f;
+            if (cublasSgemv(g_cublas, CUBLAS_OP_T, N, K, &one,
+                            (const float *)(uintptr_t)wp, K,
+                            (const float *)(uintptr_t)x, 1, &zero,
+                            (float *)(uintptr_t)y, 1) == CUBLAS_STATUS_SUCCESS)
+                return;
+            /* library rejected it: fall through to the dedicated kernel */
+        }
+#endif
         CUdeviceptr nb = 0;
         void *p[6] = { &wp, &x, &nb, &y, &N, &K };
         launch1d(f_gemv, N * 32, 256, p);
@@ -2734,6 +2761,18 @@ static int kuda_setup(const char *cubin_path)
     CHECK(kuModuleGetFunction(&f_q6k_gemv, mod, "q6k_gemv"));
     CHECK(kuModuleGetFunction(&f_q4k_row, mod, "q4k_row"));
     CHECK(kuModuleGetFunction(&f_q6k_row, mod, "q6k_row"));
+#ifdef LLM_HOST
+    if (getenv("LLM_KUBLAS")) {
+        if (cublasCreate(&g_cublas) == CUBLAS_STATUS_SUCCESS) {
+            cublasSetStream(g_cublas, stream);
+            use_kublas = 1;
+            printf("llm: FP32 GEMV routed through libkublas\n");
+        } else {
+            printf("llm: LLM_KUBLAS set but cublas init failed; "
+                   "using direct kernels\n");
+        }
+    }
+#endif
     return 1;
 }
 

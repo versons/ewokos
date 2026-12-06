@@ -27,7 +27,7 @@
 #include <kuda.h>
 #include <stdint.h>
 
-#define KUDA_MAX_KERNELS 64
+#define KUDA_MAX_KERNELS 96
 #define KUDA_MAX_PARAMS  32
 #define KUDA_NAME_MAX    128
 
@@ -62,6 +62,8 @@ struct CUctx_st {
     struct CUmod_st *mods;
     struct CUstream_st *streams;
     struct CUevent_st *events;
+    struct CUgraph_st *graphs;
+    struct CUgraphExec_st *graphexecs;
     struct CUctx_st *next;
 };
 
@@ -90,6 +92,13 @@ struct CUstream_st {
     CUcontext ctx;
     unsigned flags;
     void *be_priv;
+    /* Stream capture (M0): while capture != NULL the stream records kernel
+     * launches into a graph instead of executing them, chained as a linear
+     * dependency from capture_tail.  Set by kuStreamBeginCapture, handed to
+     * the caller and cleared by kuStreamEndCapture. */
+    struct CUgraph_st *capture;
+    struct CUgraphNode_st *capture_tail;
+    unsigned capture_mode;
     struct CUstream_st *next;
 };
 
@@ -98,6 +107,64 @@ struct CUevent_st {
     unsigned flags;
     void *be_priv;
     struct CUevent_st *next;
+};
+
+/* CUDA Graph objects (M0: kernel nodes only).
+ *
+ * A graph is a DAG of nodes; each kernel node carries a snapshot of one
+ * launch (function, grid/block/smem and a heap copy of the packed parameter
+ * window) plus the set of nodes it depends on.  Instantiating validates the
+ * DAG and freezes a topological execution order; launching replays that order
+ * through the backend, re-validating each function handle so a graph never
+ * dereferences a module freed since it was recorded. */
+enum kuda_graph_node_kind {
+    KUDA_GRAPH_NODE_KERNEL = 0
+};
+
+struct CUgraphNode_st {
+    CUgraph graph;                    /* owning graph */
+    struct CUgraphNode_st *next;      /* membership in graph->nodes */
+    enum kuda_graph_node_kind kind;
+    /* kernel snapshot */
+    CUfunction func;
+    unsigned grid[3];
+    unsigned block[3];
+    unsigned smem;
+    uint8_t *params;                  /* packed window copy (params_size bytes) */
+    unsigned params_size;
+    /* edges: this node runs after every deps[i] */
+    struct CUgraphNode_st **deps;
+    int ndeps;
+    /* instantiate scratch: reverse edges + Kahn bookkeeping */
+    struct CUgraphNode_st **children;
+    int nchildren;
+    int indeg;
+};
+
+struct CUgraph_st {
+    CUcontext ctx;
+    struct CUgraphNode_st *nodes;     /* singly-linked head */
+    int nnodes;
+    struct CUgraph_st *next;          /* liveness on ctx */
+};
+
+/* One frozen launch in an executable graph: a deep copy of a kernel node so
+ * the exec outlives its source graph (NVIDIA lets cuGraphDestroy run right
+ * after cuGraphInstantiate). */
+struct kuda_exec_node {
+    CUfunction func;
+    unsigned grid[3];
+    unsigned block[3];
+    unsigned smem;
+    uint8_t *params;                  /* owned packed-window copy */
+    unsigned params_size;
+};
+
+struct CUgraphExec_st {
+    CUcontext ctx;
+    struct kuda_exec_node *nodes;     /* topological replay order */
+    int norder;
+    struct CUgraphExec_st *next;      /* liveness on ctx */
 };
 
 struct kuda_launch_cfg {
@@ -148,6 +215,30 @@ struct kuda_backend {
     CUresult (*event_sync)(CUevent ev);
     CUresult (*event_query)(CUevent ev);
     CUresult (*event_elapsed)(CUevent start, CUevent end, float *ms);
+    /* Stream-ordered variants used by the *Async core entry points.
+     * s == NULL addresses the context's default stream.  A backend that
+     * executes every operation inline (the CPU sim) may leave these NULL:
+     * the core then falls back to the synchronous hook above, which is
+     * ordered by construction.  A backend that queues work (deferred
+     * batching, GPU channels) MUST implement these so async copies stay
+     * ordered against launches on the same stream; returning
+     * KUDA_ERROR_NOT_SUPPORTED is never better than silence here. */
+    CUresult (*memcpy_h2d_async)(CUcontext ctx, CUdeviceptr dst, const void *src, size_t n, CUstream s);
+    CUresult (*memcpy_d2h_async)(CUcontext ctx, void *dst, CUdeviceptr src, size_t n, CUstream s);
+    CUresult (*memcpy_d2d_async)(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream s);
+    CUresult (*memset_d8_async)(CUcontext ctx, CUdeviceptr dst, unsigned char v, size_t n, CUstream s);
+    CUresult (*memset_d32_async)(CUcontext ctx, CUdeviceptr dst, unsigned int v, size_t n, CUstream s);
+    /* Run fn once the stream's queued work has completed.  NULL hook: the
+     * core invokes the callback inline, sound only for synchronous
+     * backends (same rule as the async copies). */
+    CUresult (*stream_add_callback)(CUcontext ctx, CUstream s,
+                                    CUstreamCallback fn, void *user);
+    /* Whole-graph submission.  A backend that can push an instantiated
+     * graph's node list to the device as one batch (a GPU channel / deferred
+     * submit) sets this; a NULL hook (the CPU sim) makes the core replay the
+     * topological order through launch() node by node, which is correct and
+     * ordered by construction. */
+    CUresult (*graph_launch)(CUcontext ctx, CUgraphExec exec, CUstream s);
 };
 
 /* CPU simulation backend (backend_sim.c), the no-GPU fallback. */
@@ -182,12 +273,28 @@ int kuda_mod_live(CUmodule mod);
 int kuda_func_live(CUfunction f);
 int kuda_stream_live(CUstream s);
 int kuda_event_live(CUevent ev);
+int kuda_graph_live(CUgraph g);
+int kuda_graphnode_live(CUgraphNode n);
+int kuda_graphexec_live(CUgraphExec e);
 CUresult kuda_current_ctx(CUcontext *out);
 
 /* Unlink from the owner, release backend state and free (module.c/stream.c). */
 void kuda_module_destroy(CUmodule mod);
 void kuda_stream_destroy(CUstream s);
 void kuda_event_destroy(CUevent ev);
+void kuda_graph_destroy(CUgraph g);
+void kuda_graphexec_destroy(CUgraphExec e);
+
+/* Launch support shared between kuLaunchKernel and graph node recording
+ * (launch.c / graph.c). */
+CUresult kuda_check_launch_dims(CUcontext ctx, const unsigned *grid,
+                                const unsigned *block);
+CUresult kuda_launch_pack_copy(CUfunction f, void **kernelParams, void **extra,
+                               uint8_t **buf, unsigned *size);
+/* Record a captured kernel launch (called from kuLaunchKernel when the target
+ * stream is capturing); copies cfg->params into a new graph node. */
+CUresult kuda_stream_capture_launch(CUstream s, CUfunction f,
+                                    const struct kuda_launch_cfg *cfg);
 
 /* Dynamic shared memory a launch of f may request: the opt-in value set via
  * kuFuncSetAttribute, else MAX_SHARED_MEMORY_PER_BLOCK minus the kernel's

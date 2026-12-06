@@ -5,6 +5,7 @@
  */
 #include "../libs/kuda/ops/vec_add.cu"
 #include "../libs/kuda/ops/gemm.cu"
+#include "../libs/kuda/ops/gemm_ex.cu"
 #include "../libs/kuda/ops/layernorm.cu"
 #include "../libs/kuda/ops/softmax.cu"
 #include "../libs/kuda/ops/gelu.cu"

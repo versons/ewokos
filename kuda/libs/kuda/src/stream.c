@@ -105,6 +105,26 @@ CUresult kuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags)
     return ctx->be->stream_wait_event(ctx, hStream, hEvent, Flags);
 }
 
+CUresult kuStreamAddCallback(CUstream hStream, CUstreamCallback fp,
+                             void *userData, unsigned int Flags)
+{
+    CUcontext ctx;
+    CUresult r = kuda_current_ctx(&ctx);
+    if (r)
+        return r;
+    /* NVIDIA: reserved flags must be zero, and the callback is mandatory. */
+    if (Flags != 0 || !fp)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (hStream && !stream_ok(hStream, ctx))
+        return KUDA_ERROR_INVALID_HANDLE;
+    if (ctx->be->stream_add_callback)
+        return ctx->be->stream_add_callback(ctx, hStream, fp, userData);
+    /* Synchronous backend: the stream is already drained, so the callback
+     * reports completion right here (NULL stream = default stream). */
+    fp(hStream, KUDA_SUCCESS, userData);
+    return KUDA_SUCCESS;
+}
+
 CUresult kuEventCreate(CUevent *phEvent, unsigned int Flags)
 {
     CUcontext ctx;

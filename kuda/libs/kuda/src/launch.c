@@ -86,6 +86,55 @@ static CUresult check_dims(CUcontext ctx, const unsigned *grid,
     return threads > (uint64_t)max ? KUDA_ERROR_INVALID_VALUE : KUDA_SUCCESS;
 }
 
+static CUresult check_dims(CUcontext ctx, const unsigned *grid,
+                           const unsigned *block);
+
+CUresult kuda_check_launch_dims(CUcontext ctx, const unsigned *grid,
+                                const unsigned *block)
+{
+    return check_dims(ctx, grid, block);
+}
+
+/* Pack kernelParams/extra into a freshly malloc'd parameter window copy, for
+ * graph nodes that must outlive the launching call.  Reuses the same packing
+ * as kuLaunchKernel so a recorded node is byte-identical to a direct launch. */
+CUresult kuda_launch_pack_copy(CUfunction f, void **kernelParams, void **extra,
+                               uint8_t **buf, unsigned *size)
+{
+    const struct kuda_kernel_info *k = f->kernel;
+    *buf = NULL;
+    *size = 0;
+    if (k->param_total == 0)
+        return KUDA_SUCCESS;
+    uint8_t *b = (uint8_t *)malloc(k->param_total);
+    if (!b)
+        return KUDA_ERROR_OUT_OF_MEMORY;
+    memset(b, 0, k->param_total);
+    CUresult r;
+    if (extra) {
+        const void *pbuf;
+        size_t psz;
+        r = parse_extra(extra, &pbuf, &psz);
+        if (!r) {
+            if (psz > k->param_total)
+                r = KUDA_ERROR_INVALID_VALUE;
+            else if (psz)
+                memcpy(b, pbuf, psz);
+        }
+    } else if (k->nparams > 0) {
+        r = pack_params(k, kernelParams, b, k->param_total);
+    } else {
+        r = KUDA_SUCCESS;
+    }
+    if (r) {
+        free(b);
+        return r;
+    }
+    *buf = b;
+    *size = k->param_total;
+    return KUDA_SUCCESS;
+}
+
 CUresult kuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
@@ -166,6 +215,15 @@ CUresult kuLaunchKernel(CUfunction f,
     cfg.stream = hStream;
     cfg.params = window;
     cfg.params_size = k->param_total;
+
+    /* Stream capture: record this launch as a graph node instead of running
+     * it.  The window is copied inside so the node outlives this call. */
+    if (hStream && hStream->capture) {
+        r = kuda_stream_capture_launch(hStream, f, &cfg);
+        free(heap);
+        return r;
+    }
+
     r = ctx->be->launch(ctx, f, &cfg);
     free(heap);
     return r;

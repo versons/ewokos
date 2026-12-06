@@ -34,6 +34,9 @@ typedef struct CUmod_st *CUmodule;
 typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
+typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphNode_st *CUgraphNode;
+typedef struct CUgraphExec_st *CUgraphExec;
 
 typedef enum kudaError_enum {
     KUDA_SUCCESS                  = 0,
@@ -122,6 +125,36 @@ typedef enum CUfunction_attribute_enum {
 #define KU_EVENT_DISABLE_TIMING  0x2
 #define KU_EVENT_INTERPROCESS    0x4
 
+/* kuStreamAddCallback completion handler (NVIDIA CUstreamCallback) */
+typedef void (*CUstreamCallback)(CUstream hStream, CUresult status,
+                                 void *userData);
+
+/* Stream capture (NVIDIA cuStreamBeginCapture / cuStreamIsCapturing) */
+typedef enum CUstreamCapture_mode {
+    CU_STREAM_CAPTURE_MODE_GLOBAL      = 0,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    CU_STREAM_CAPTURE_MODE_RELAXED     = 2
+} CUstreamCaptureMode;
+
+typedef enum CUstreamCapture_status {
+    CU_STREAM_CAPTURE_STATUS_NONE       = 0,
+    CU_STREAM_CAPTURE_STATUS_ACTIVE     = 1,
+    CU_STREAM_CAPTURE_STATUS_INVALIDATED = 2
+} CUstreamCaptureStatus;
+
+/* cuGraphAddKernelNode parameters (NVIDIA CUDA_KERNEL_NODE_PARAMS).  A
+ * kernel node snapshots one launch: the function, its geometry and either a
+ * kernelParams array (indexed by argument ordinal, as in kuLaunchKernel) or
+ * an extra options list. */
+typedef struct CUDA_KERNEL_NODE_PARAMS_st {
+    CUfunction func;
+    unsigned int gridDimX, gridDimY, gridDimZ;
+    unsigned int blockDimX, blockDimY, blockDimZ;
+    unsigned int sharedMemBytes;
+    void **kernelParams;
+    void **extra;
+} CUDA_KERNEL_NODE_PARAMS;
+
 /* kuLaunchKernel extra parameter list */
 #define KU_LAUNCH_PARAM_END            ((void *)0x00)
 #define KU_LAUNCH_PARAM_BUFFER_POINTER ((void *)0x01)
@@ -183,6 +216,15 @@ CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t By
 CUresult kuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N);
 CUresult kuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N);
 
+/* Stream-ordered copies.  hStream NULL = default stream.  On a fully
+ * synchronous backend (CPU sim) they complete inline; a queueing GPU BSP
+ * keeps them ordered against launches on the same stream. */
+CUresult kuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount, CUstream hStream);
+CUresult kuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream);
+CUresult kuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream);
+CUresult kuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream hStream);
+CUresult kuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream hStream);
+
 CUresult kuLaunchKernel(CUfunction f,
                         unsigned int gridDimX, unsigned int gridDimY, unsigned int gridDimZ,
                         unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
@@ -194,6 +236,8 @@ CUresult kuStreamDestroy_v2(CUstream hStream);
 CUresult kuStreamSynchronize(CUstream hStream);
 CUresult kuStreamQuery(CUstream hStream);
 CUresult kuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags);
+CUresult kuStreamAddCallback(CUstream hStream, CUstreamCallback fp,
+                             void *userData, unsigned int Flags);
 
 CUresult kuEventCreate(CUevent *phEvent, unsigned int Flags);
 CUresult kuEventDestroy_v2(CUevent hEvent);
@@ -201,6 +245,29 @@ CUresult kuEventRecord(CUevent hEvent, CUstream hStream);
 CUresult kuEventSynchronize(CUevent hEvent);
 CUresult kuEventQuery(CUevent hEvent);
 CUresult kuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd);
+
+/* CUDA Graphs (M0): kernel-node graphs built explicitly or by stream
+ * capture, instantiated into a frozen topological order and replayed.  Only
+ * kernel nodes are supported; capturing copies/memsets or launching a graph
+ * from inside a capture returns KUDA_ERROR_NOT_SUPPORTED. */
+CUresult kuGraphCreate(CUgraph *phGraph, unsigned int flags);
+CUresult kuGraphDestroy(CUgraph hGraph);
+CUresult kuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph,
+                              const CUgraphNode *dependencies,
+                              size_t numDependencies,
+                              const CUDA_KERNEL_NODE_PARAMS *nodeParams);
+CUresult kuGraphGetNodes(CUgraph hGraph, CUgraphNode *nodes, size_t *numNodes);
+CUresult kuGraphKernelNodeGetParams(CUgraphNode hNode,
+                                    CUDA_KERNEL_NODE_PARAMS *nodeParams);
+CUresult kuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph,
+                               unsigned long long flags);
+CUresult kuGraphUpload(CUgraphExec hGraphExec, CUstream hStream);
+CUresult kuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream);
+CUresult kuGraphExecDestroy(CUgraphExec hGraphExec);
+
+CUresult kuStreamBeginCapture_v2(CUstream hStream, CUstreamCaptureMode mode);
+CUresult kuStreamEndCapture(CUstream hStream, CUgraph *phGraph);
+CUresult kuStreamIsCapturing(CUstream hStream, CUstreamCaptureStatus *captureStatus);
 
 CUresult kuGetErrorString(CUresult error, const char **pStr);
 CUresult kuGetErrorName(CUresult error, const char **pStr);
@@ -216,8 +283,13 @@ CUresult kuGetErrorName(CUresult error, const char **pStr);
 #define kuMemcpyDtoD     kuMemcpyDtoD_v2
 #define kuMemsetD8       kuMemsetD8_v2
 #define kuMemsetD32      kuMemsetD32_v2
+#define kuMemcpyHtoDAsync kuMemcpyHtoDAsync_v2
+#define kuMemcpyDtoHAsync kuMemcpyDtoHAsync_v2
+#define kuMemcpyDtoDAsync kuMemcpyDtoDAsync_v2
 #define kuStreamDestroy  kuStreamDestroy_v2
 #define kuEventDestroy   kuEventDestroy_v2
+#define kuGraphInstantiate kuGraphInstantiate_v2
+#define kuStreamBeginCapture kuStreamBeginCapture_v2
 
 #ifdef __cplusplus
 }
