@@ -103,6 +103,24 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
                               const float *alpha, const float *A, int lda,
                               const float *B, int ldb, const float *beta,
                               float *C, int ldc);
+/* Batched level 3 (M0): batchCount independent GEMMs, host scalars only.
+ * SgemmBatched takes a host array of device matrix pointers; SgemmStridedBatched
+ * walks one buffer per operand by a per-matrix element stride.  Both are the
+ * shell looping gemm_ex; they add no new kernel. */
+cublasStatus_t cublasSgemmBatched(cublasHandle_t handle, cublasOperation_t transa,
+                                  cublasOperation_t transb, int m, int n, int k,
+                                  const float *alpha, const float *Aarray[],
+                                  int lda, const float *Barray[], int ldb,
+                                  const float *beta, float *Carray[], int ldc,
+                                  int batchCount);
+cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t handle,
+                                  cublasOperation_t transa,
+                                  cublasOperation_t transb, int m, int n, int k,
+                                  const float *alpha, const float *A, int lda,
+                                  long long int strideA, const float *B, int ldb,
+                                  long long int strideB, const float *beta,
+                                  float *C, int ldc, long long int strideC,
+                                  int batchCount);
 cublasStatus_t cublasGemmEx(cublasHandle_t handle, cublasOperation_t transa,
                             cublasOperation_t transb, int m, int n, int k,
                             const void *alpha, const void *A, cudaDataType_t Atype,

@@ -197,6 +197,100 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle, cublasOperation_t transa,
                           (CUdeviceptr)(uintptr_t)C, ldc);
 }
 
+/* Shared front-end validation for the batched level-3 calls: the same cuBLAS
+ * contract as cublasSgemm_v2 plus batchCount, host pointer mode and the array
+ * of matrix pointers.  Returns a status; on SUCCESS the caller loops. */
+static cublasStatus_t gemm_batched_check(cublasHandle_t handle,
+                                         cublasOperation_t transa,
+                                         cublasOperation_t transb, int m, int n,
+                                         int k, const float *alpha,
+                                         const float *beta, int lda, int ldb,
+                                         int ldc, int batchCount)
+{
+    if (!handle)
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    if (!alpha || !beta)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (handle->pm != CUBLAS_POINTER_MODE_HOST)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (transa == CUBLAS_OP_C || transb == CUBLAS_OP_C)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (m < 0 || n < 0 || k < 0 || lda <= 0 || ldb <= 0 || ldc <= 0 ||
+        batchCount < 0)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasSgemmBatched(cublasHandle_t handle, cublasOperation_t transa,
+                                  cublasOperation_t transb, int m, int n, int k,
+                                  const float *alpha, const float *Aarray[],
+                                  int lda, const float *Barray[], int ldb,
+                                  const float *beta, float *Carray[], int ldc,
+                                  int batchCount)
+{
+    cublasStatus_t chk = gemm_batched_check(handle, transa, transb, m, n, k,
+                                            alpha, beta, lda, ldb, ldc, batchCount);
+    if (chk != CUBLAS_STATUS_SUCCESS)
+        return chk;
+    if (m == 0 || n == 0)
+        return CUBLAS_STATUS_SUCCESS; /* empty output */
+    if (batchCount == 0)
+        return CUBLAS_STATUS_SUCCESS; /* no-op: nothing to iterate */
+    if (!Aarray || !Barray || !Carray)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    for (int i = 0; i < batchCount; i++) {
+        const float *A = Aarray[i];
+        const float *B = Barray[i];
+        float *C = Carray[i];
+        if (!A || !B || !C)
+            return CUBLAS_STATUS_INVALID_VALUE;
+        cublasStatus_t st = gemm_ex_launch(handle, (int)transa, (int)transb, m, n,
+                                           k, *alpha,
+                                           (CUdeviceptr)(uintptr_t)A, lda,
+                                           (CUdeviceptr)(uintptr_t)B, ldb, *beta,
+                                           (CUdeviceptr)(uintptr_t)C, ldc);
+        if (st != CUBLAS_STATUS_SUCCESS)
+            return st;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasSgemmStridedBatched(cublasHandle_t handle,
+                                  cublasOperation_t transa,
+                                  cublasOperation_t transb, int m, int n, int k,
+                                  const float *alpha, const float *A, int lda,
+                                  long long int strideA, const float *B, int ldb,
+                                  long long int strideB, const float *beta,
+                                  float *C, int ldc, long long int strideC,
+                                  int batchCount)
+{
+    cublasStatus_t chk = gemm_batched_check(handle, transa, transb, m, n, k,
+                                            alpha, beta, lda, ldb, ldc, batchCount);
+    if (chk != CUBLAS_STATUS_SUCCESS)
+        return chk;
+    if (m == 0 || n == 0)
+        return CUBLAS_STATUS_SUCCESS; /* empty output */
+    if (batchCount == 0)
+        return CUBLAS_STATUS_SUCCESS; /* no-op: nothing to iterate */
+    if (!A || !B || !C)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    for (int i = 0; i < batchCount; i++) {
+        /* strides are counted in elements; offsets stay in 64-bit to avoid
+         * overflow before the pointer add */
+        const float *Ai = A + (long long)i * strideA;
+        const float *Bi = B + (long long)i * strideB;
+        float *Ci = C + (long long)i * strideC;
+        cublasStatus_t st = gemm_ex_launch(handle, (int)transa, (int)transb, m, n,
+                                           k, *alpha,
+                                           (CUdeviceptr)(uintptr_t)Ai, lda,
+                                           (CUdeviceptr)(uintptr_t)Bi, ldb, *beta,
+                                           (CUdeviceptr)(uintptr_t)Ci, ldc);
+        if (st != CUBLAS_STATUS_SUCCESS)
+            return st;
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 cublasStatus_t cublasSgemv_v2(cublasHandle_t handle, cublasOperation_t trans,
                               int m, int n, const float *alpha, const float *A,
                               int lda, const float *x, int incx,

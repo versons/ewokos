@@ -916,6 +916,127 @@ int main(void)
     CHECK(cublasDestroy(NULL) == CUBLAS_STATUS_INVALID_VALUE);
     CHECK_R(kuStreamDestroy(hst));
 
+    /* --- K: kublas batched / strided-batched GEMM ------------------------ */
+    cublasHandle_t kh = NULL;
+    CHECK_CB(cublasCreate(&kh));
+    /* Strided: every (opA,opB) combination, batch matrices packed contiguously
+     * and walked by an element stride, against the column-major oracle. */
+    {
+        int M = 3, Nn = 4, Kk = 5, batch = 2;
+        const int ops[2] = { CUBLAS_OP_N, CUBLAS_OP_T };
+        for (int ai = 0; ai < 2; ai++)
+        for (int bi = 0; bi < 2; bi++) {
+            int tA = ops[ai], tB = ops[bi];
+            int lda = (tA == CUBLAS_OP_N) ? M : Kk;
+            int ldb = (tB == CUBLAS_OP_N) ? Kk : Nn;
+            int nA = lda * ((tA == CUBLAS_OP_N) ? Kk : M);
+            int nB = ldb * ((tB == CUBLAS_OP_N) ? Nn : Kk);
+            int nC = M * Nn;
+            long long sA = nA, sB = nB, sC = nC;
+            float *A = (float *)malloc((size_t)batch * nA * 4);
+            float *B = (float *)malloc((size_t)batch * nB * 4);
+            float *Ci = (float *)malloc((size_t)batch * nC * 4);
+            float *Cr = (float *)malloc((size_t)batch * nC * 4);
+            float *Co = (float *)malloc((size_t)batch * nC * 4);
+            for (int b = 0; b < batch; b++) {
+                float *Ab = A + (size_t)b * sA, *Bb = B + (size_t)b * sB;
+                float *Cb = Ci + (size_t)b * sC;
+                for (int i = 0; i < nA; i++) Ab[i] = (float)((i + 3 * b) % 7) * 0.5f - 1.0f;
+                for (int i = 0; i < nB; i++) Bb[i] = (float)((i + 5 * b) % 5) * 0.25f;
+                for (int i = 0; i < nC; i++) Cb[i] = (float)((i + b) % 3) * 0.125f;
+            }
+            float alpha = 1.5f, beta = 0.5f;
+            for (int b = 0; b < batch; b++)
+                ref_gemm_cm(tA, tB, M, Nn, Kk, alpha, A + (size_t)b * sA, lda,
+                            B + (size_t)b * sB, ldb, beta, Ci + (size_t)b * sC, M,
+                            Cr + (size_t)b * sC);
+            CUdeviceptr dA = 0, dB = 0, dC = 0;
+            CHECK_R(kuMemAlloc_v2(&dA, (size_t)batch * nA * 4));
+            CHECK_R(kuMemAlloc_v2(&dB, (size_t)batch * nB * 4));
+            CHECK_R(kuMemAlloc_v2(&dC, (size_t)batch * nC * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dA, A, (size_t)batch * nA * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dB, B, (size_t)batch * nB * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dC, Ci, (size_t)batch * nC * 4));
+            CHECK_CB(cublasSgemmStridedBatched(kh, tA, tB, M, Nn, Kk, &alpha,
+                        (float *)(uintptr_t)dA, lda, sA, (float *)(uintptr_t)dB,
+                        ldb, sB, &beta, (float *)(uintptr_t)dC, M, sC, batch));
+            CHECK_R(kuMemcpyDtoH_v2(Co, dC, (size_t)batch * nC * 4));
+            int ok = 1;
+            for (int i = 0; i < batch * nC; i++)
+                if (!closef(Co[i], Cr[i], 1e-3f)) { ok = 0; break; }
+            CHECK(ok);
+            CHECK_R(kuMemFree_v2(dA)); CHECK_R(kuMemFree_v2(dB));
+            CHECK_R(kuMemFree_v2(dC));
+            free(A); free(B); free(Ci); free(Cr); free(Co);
+        }
+    }
+    /* Batched (host array of device matrix pointers), opN/opN, distinct per
+     * batch element, against the oracle. */
+    {
+        int M = 2, Nn = 3, Kk = 2, batch = 3;
+        int lda = M, ldb = Kk, ldc = M;
+        int nA = M * Kk, nB = Kk * Nn, nC = M * Nn;
+        float alpha = 2.0f, beta = 0.25f;
+        CUdeviceptr dA[3], dB[3], dC[3];
+        const float *Aarr[3], *Barr[3]; float *Carr[3];
+        float hA[3][4], hB[3][6], hC[3][6], hR[3][6], hO[3][6];
+        for (int b = 0; b < batch; b++) {
+            for (int i = 0; i < nA; i++) hA[b][i] = (float)((i + b) % 4) * 0.5f + 1.0f;
+            for (int i = 0; i < nB; i++) hB[b][i] = (float)((i + 2 * b) % 6) * 0.3f;
+            for (int i = 0; i < nC; i++) hC[b][i] = (float)((i + b) % 3) * 0.2f;
+            CHECK_R(kuMemAlloc_v2(&dA[b], (size_t)nA * 4));
+            CHECK_R(kuMemAlloc_v2(&dB[b], (size_t)nB * 4));
+            CHECK_R(kuMemAlloc_v2(&dC[b], (size_t)nC * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dA[b], hA[b], (size_t)nA * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dB[b], hB[b], (size_t)nB * 4));
+            CHECK_R(kuMemcpyHtoD_v2(dC[b], hC[b], (size_t)nC * 4));
+            Aarr[b] = (const float *)(uintptr_t)dA[b];
+            Barr[b] = (const float *)(uintptr_t)dB[b];
+            Carr[b] = (float *)(uintptr_t)dC[b];
+            ref_gemm_cm(CUBLAS_OP_N, CUBLAS_OP_N, M, Nn, Kk, alpha, hA[b], lda,
+                        hB[b], ldb, beta, hC[b], ldc, hR[b]);
+        }
+        CHECK_CB(cublasSgemmBatched(kh, CUBLAS_OP_N, CUBLAS_OP_N, M, Nn, Kk,
+                    &alpha, Aarr, lda, Barr, ldb, &beta, Carr, ldc, batch));
+        int ok = 1;
+        for (int b = 0; b < batch && ok; b++) {
+            CHECK_R(kuMemcpyDtoH_v2(hO[b], dC[b], (size_t)nC * 4));
+            for (int i = 0; i < nC; i++)
+                if (!closef(hO[b][i], hR[b][i], 1e-3f)) { ok = 0; break; }
+        }
+        CHECK(ok);
+        for (int b = 0; b < batch; b++) {
+            CHECK_R(kuMemFree_v2(dA[b])); CHECK_R(kuMemFree_v2(dB[b]));
+            CHECK_R(kuMemFree_v2(dC[b]));
+        }
+    }
+    /* kublas batched error paths (nothing runs on rejection) */
+    CHECK(cublasSgemmBatched(NULL, CUBLAS_OP_N, CUBLAS_OP_N, 1, 1, 1,
+              &((float){1}), NULL, 1, NULL, 1, &((float){0}), NULL, 1, 1)
+          == CUBLAS_STATUS_NOT_INITIALIZED);
+    CHECK(cublasSgemmStridedBatched(NULL, CUBLAS_OP_N, CUBLAS_OP_N, 1, 1, 1,
+              &((float){1}), NULL, 1, 0, NULL, 1, 0, &((float){0}), NULL, 1, 0, 1)
+          == CUBLAS_STATUS_NOT_INITIALIZED);
+    CHECK(cublasSgemmBatched(kh, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &((float){1}),
+              NULL, 2, NULL, 2, &((float){0}), NULL, 2, -1) == CUBLAS_STATUS_INVALID_VALUE);
+    CHECK(cublasSgemmStridedBatched(kh, CUBLAS_OP_C, CUBLAS_OP_N, 2, 2, 2,
+              &((float){1}), NULL, 2, 0, NULL, 2, 0, &((float){0}), NULL, 2, 0, 1)
+          == CUBLAS_STATUS_NOT_SUPPORTED);
+    CHECK(cublasSgemmBatched(kh, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &((float){1}),
+              NULL, 2, NULL, 2, &((float){0}), NULL, 2, 0) == CUBLAS_STATUS_SUCCESS);
+    {   /* a NULL matrix pointer inside a nonzero batch is caught */
+        const float *badA[1] = { 0 }; const float *badB[1] = { 0 };
+        float *badC[1] = { 0 };
+        CHECK(cublasSgemmBatched(kh, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2,
+                  &((float){1}), badA, 2, badB, 2, &((float){0}), badC, 2, 1)
+              == CUBLAS_STATUS_INVALID_VALUE);
+    }
+    CHECK_CB(cublasSetPointerMode(kh, CUBLAS_POINTER_MODE_DEVICE));
+    CHECK(cublasSgemmBatched(kh, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 2, &((float){1}),
+              NULL, 2, NULL, 2, &((float){0}), NULL, 2, 1) == CUBLAS_STATUS_NOT_SUPPORTED);
+    CHECK_CB(cublasSetPointerMode(kh, CUBLAS_POINTER_MODE_HOST));
+    CHECK_CB(cublasDestroy(kh));
+
     /* --- I: CUDA Graphs (explicit DAG + stream capture) ------------------ */
     /* I1: diamond  P1: C1=A+B, P2: C2=A+B, Q: C3=C1+C2 -> 2*(A+B).
      * The combine node depends on both producers; instantiating freezes a
