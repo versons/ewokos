@@ -15,6 +15,7 @@
 #include <kuda.h>
 #include <kuda_sim.h>
 #include <cublas_v2.h>
+#include "internal.h"   /* struct kuda_backend / CUctx_st / CUgraphExec_st, kuda_backend_sim() */
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -165,6 +166,231 @@ static void stream_cb(CUstream s, CUresult status, void *user)
     g_cb_count++;
     g_cb_user = user;
     g_cb_status = status;
+}
+
+/* ---- J: queued / deferred mock backend --------------------------------
+ *
+ * A backend that models the class the real GPU BSPs belong to: it queues work
+ * instead of running it inline.  It starts from the CPU sim backend (so the
+ * actual compute still happens) and overrides only the optional hooks the
+ * core contract exposes -- the *Async copies, stream_add_callback and
+ * graph_launch -- plus the synchronous copies and sync/query points.  Every
+ * deferred op is pushed onto one FIFO and executed at a drain, in issue
+ * order.  This lets us assert the core's responsibility: it must route the
+ * async APIs to the *_async hooks (not the sync fallback), issue them in
+ * program order on the stream, submit an instantiated graph through
+ * graph_launch rather than replay node-by-node, delegate callbacks, and treat
+ * a synchronous op / synchronize as an implicit ordering point. */
+
+enum {
+    MOCK_OP_LAUNCH, MOCK_OP_H2D, MOCK_OP_D2H, MOCK_OP_D2D,
+    MOCK_OP_MEMSET8, MOCK_OP_MEMSET32, MOCK_OP_CALLBACK
+};
+
+struct mock_op {
+    int kind;
+    CUcontext ctx;
+    CUfunction func;                 /* LAUNCH */
+    struct kuda_launch_cfg cfg;      /* LAUNCH: cfg.params -> paramcopy */
+    uint8_t *paramcopy;
+    int from_graph;                  /* LAUNCH submitted via graph_launch */
+    CUdeviceptr dst;                 /* mem target */
+    CUdeviceptr src;                 /* D2D source */
+    void *hptr;                      /* host side for H2D(src) / D2H(dst) */
+    size_t n;
+    unsigned char v8;
+    unsigned int v32;
+    CUstream cbs;                    /* CALLBACK */
+    CUstreamCallback cb;
+    void *cbuser;
+};
+
+#define MOCK_QUEUE_MAX 512
+static struct mock_op g_mock_q[MOCK_QUEUE_MAX];
+static int g_mock_qn;
+static int g_mock_issue[MOCK_QUEUE_MAX];
+static int g_mock_issue_n;
+static int g_mock_async_calls;
+static int g_mock_launch_calls;      /* standalone be->launch entries */
+static int g_mock_graph_launch_calls;
+static int g_mock_graph_node_execs;  /* launches run via graph path */
+static int g_mock_callback_calls;
+static int g_mock_cb_seen;
+static const struct kuda_backend *g_sim_be;
+static struct kuda_backend g_mock_be;
+
+static void mock_record_issue(int kind)
+{
+    if (g_mock_issue_n < MOCK_QUEUE_MAX)
+        g_mock_issue[g_mock_issue_n++] = kind;
+}
+
+static int mock_push(int kind, CUcontext ctx)
+{
+    if (g_mock_qn >= MOCK_QUEUE_MAX)
+        return -1;
+    struct mock_op *op = &g_mock_q[g_mock_qn];
+    memset(op, 0, sizeof(*op));
+    op->kind = kind;
+    op->ctx = ctx;
+    return g_mock_qn++;
+}
+
+/* Execute everything queued, in issue order, by delegating to the sim backend. */
+static void mock_drain(void)
+{
+    for (int i = 0; i < g_mock_qn; i++) {
+        struct mock_op *op = &g_mock_q[i];
+        switch (op->kind) {
+        case MOCK_OP_LAUNCH:
+            g_sim_be->launch(op->ctx, op->func, &op->cfg);
+            if (op->from_graph)
+                g_mock_graph_node_execs++;
+            if (op->paramcopy) { free(op->paramcopy); op->paramcopy = NULL; }
+            break;
+        case MOCK_OP_H2D:     g_sim_be->memcpy_h2d(op->ctx, op->dst, op->hptr, op->n); break;
+        case MOCK_OP_D2H:     g_sim_be->memcpy_d2h(op->ctx, op->hptr, op->dst, op->n); break;
+        case MOCK_OP_D2D:     g_sim_be->memcpy_d2d(op->ctx, op->dst, op->src, op->n); break;
+        case MOCK_OP_MEMSET8: g_sim_be->memset_d8(op->ctx, op->dst, op->v8, op->n); break;
+        case MOCK_OP_MEMSET32:g_sim_be->memset_d32(op->ctx, op->dst, op->v32, op->n); break;
+        case MOCK_OP_CALLBACK:
+            if (op->cb) { g_mock_callback_calls++; op->cb(op->cbs, KUDA_SUCCESS, op->cbuser); }
+            break;
+        }
+    }
+    g_mock_qn = 0;
+}
+
+/* deferred launches and async copies: enqueue, never run inline */
+static CUresult mock_launch(CUcontext ctx, CUfunction f, const struct kuda_launch_cfg *cfg)
+{
+    g_mock_launch_calls++;
+    mock_record_issue(MOCK_OP_LAUNCH);
+    int i = mock_push(MOCK_OP_LAUNCH, ctx);
+    if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    struct mock_op *op = &g_mock_q[i];
+    op->func = f;
+    op->cfg = *cfg;
+    if (cfg->params && cfg->params_size) {
+        op->paramcopy = (uint8_t *)malloc(cfg->params_size);
+        memcpy(op->paramcopy, cfg->params, cfg->params_size);
+        op->cfg.params = op->paramcopy;
+    }
+    return KUDA_SUCCESS;
+}
+
+static CUresult mock_h2d_async(CUcontext ctx, CUdeviceptr d, const void *s, size_t n, CUstream st)
+{
+    (void)st; g_mock_async_calls++; mock_record_issue(MOCK_OP_H2D);
+    int i = mock_push(MOCK_OP_H2D, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].dst = d; g_mock_q[i].hptr = (void *)s; g_mock_q[i].n = n; return KUDA_SUCCESS;
+}
+static CUresult mock_d2h_async(CUcontext ctx, void *d, CUdeviceptr s, size_t n, CUstream st)
+{
+    (void)st; g_mock_async_calls++; mock_record_issue(MOCK_OP_D2H);
+    int i = mock_push(MOCK_OP_D2H, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].dst = s; g_mock_q[i].hptr = d; g_mock_q[i].n = n; return KUDA_SUCCESS;
+}
+static CUresult mock_d2d_async(CUcontext ctx, CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st)
+{
+    (void)st; g_mock_async_calls++; mock_record_issue(MOCK_OP_D2D);
+    int i = mock_push(MOCK_OP_D2D, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].dst = d; g_mock_q[i].src = s; g_mock_q[i].n = n; return KUDA_SUCCESS;
+}
+static CUresult mock_memset8_async(CUcontext ctx, CUdeviceptr d, unsigned char v, size_t n, CUstream st)
+{
+    (void)st; g_mock_async_calls++; mock_record_issue(MOCK_OP_MEMSET8);
+    int i = mock_push(MOCK_OP_MEMSET8, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].dst = d; g_mock_q[i].v8 = v; g_mock_q[i].n = n; return KUDA_SUCCESS;
+}
+static CUresult mock_memset32_async(CUcontext ctx, CUdeviceptr d, unsigned int v, size_t n, CUstream st)
+{
+    (void)st; g_mock_async_calls++; mock_record_issue(MOCK_OP_MEMSET32);
+    int i = mock_push(MOCK_OP_MEMSET32, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].dst = d; g_mock_q[i].v32 = v; g_mock_q[i].n = n; return KUDA_SUCCESS;
+}
+
+/* synchronous ops are implicit ordering points: drain, then run via sim */
+static CUresult mock_memcpy_h2d(CUcontext ctx, CUdeviceptr d, const void *s, size_t n)
+{ mock_drain(); return g_sim_be->memcpy_h2d(ctx, d, s, n); }
+static CUresult mock_memcpy_d2h(CUcontext ctx, void *d, CUdeviceptr s, size_t n)
+{ mock_drain(); return g_sim_be->memcpy_d2h(ctx, d, s, n); }
+static CUresult mock_memcpy_d2d(CUcontext ctx, CUdeviceptr d, CUdeviceptr s, size_t n)
+{ mock_drain(); return g_sim_be->memcpy_d2d(ctx, d, s, n); }
+static CUresult mock_memset_d8(CUcontext ctx, CUdeviceptr d, unsigned char v, size_t n)
+{ mock_drain(); return g_sim_be->memset_d8(ctx, d, v, n); }
+static CUresult mock_memset_d32(CUcontext ctx, CUdeviceptr d, unsigned int v, size_t n)
+{ mock_drain(); return g_sim_be->memset_d32(ctx, d, v, n); }
+static CUresult mock_stream_sync(CUcontext ctx, CUstream s) { (void)ctx; (void)s; mock_drain(); return KUDA_SUCCESS; }
+static CUresult mock_ctx_sync(CUcontext ctx) { (void)ctx; mock_drain(); return KUDA_SUCCESS; }
+static CUresult mock_stream_query(CUcontext ctx, CUstream s) { (void)ctx; (void)s; return g_mock_qn ? KUDA_ERROR_NOT_READY : KUDA_SUCCESS; }
+
+static CUresult mock_add_callback(CUcontext ctx, CUstream s, CUstreamCallback fn, void *user)
+{
+    mock_record_issue(MOCK_OP_CALLBACK);
+    int i = mock_push(MOCK_OP_CALLBACK, ctx); if (i < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+    g_mock_q[i].cbs = s; g_mock_q[i].cb = fn; g_mock_q[i].cbuser = user; return KUDA_SUCCESS;
+}
+
+/* whole-graph submission: enqueue every topological node as one batch */
+static CUresult mock_graph_launch(CUcontext ctx, CUgraphExec exec, CUstream s)
+{
+    g_mock_graph_launch_calls++;
+    for (int i = 0; i < exec->norder; i++) {
+        struct kuda_exec_node *nd = &exec->nodes[i];
+        int k = mock_push(MOCK_OP_LAUNCH, ctx);
+        if (k < 0) return KUDA_ERROR_OUT_OF_MEMORY;
+        struct mock_op *op = &g_mock_q[k];
+        op->func = nd->func;
+        op->from_graph = 1;
+        op->cfg.grid[0] = nd->grid[0]; op->cfg.grid[1] = nd->grid[1]; op->cfg.grid[2] = nd->grid[2];
+        op->cfg.block[0] = nd->block[0]; op->cfg.block[1] = nd->block[1]; op->cfg.block[2] = nd->block[2];
+        op->cfg.smem = nd->smem;
+        op->cfg.stream = s;
+        if (nd->params && nd->params_size) {
+            op->paramcopy = (uint8_t *)malloc(nd->params_size);
+            memcpy(op->paramcopy, nd->params, nd->params_size);
+            op->cfg.params = op->paramcopy;
+            op->cfg.params_size = nd->params_size;
+        }
+    }
+    return KUDA_SUCCESS;
+}
+
+/* The callback observes the device buffer's first byte (a host pointer on sim). */
+static void mock_obs_cb(CUstream s, CUresult st, void *user)
+{
+    (void)s; (void)st;
+    CUdeviceptr p = (CUdeviceptr)(uintptr_t)user;
+    g_mock_cb_seen = (int)(*(const unsigned char *)(const void *)(uintptr_t)p);
+}
+
+static void mock_install(CUcontext c)
+{
+    g_sim_be = kuda_backend_sim();
+    g_mock_be = *g_sim_be;               /* inherit every sim hook */
+    g_mock_be.name = "mock-queued";
+    g_mock_be.launch = mock_launch;
+    g_mock_be.memcpy_h2d = mock_memcpy_h2d;
+    g_mock_be.memcpy_d2h = mock_memcpy_d2h;
+    g_mock_be.memcpy_d2d = mock_memcpy_d2d;
+    g_mock_be.memset_d8 = mock_memset_d8;
+    g_mock_be.memset_d32 = mock_memset_d32;
+    g_mock_be.memcpy_h2d_async = mock_h2d_async;
+    g_mock_be.memcpy_d2h_async = mock_d2h_async;
+    g_mock_be.memcpy_d2d_async = mock_d2d_async;
+    g_mock_be.memset_d8_async = mock_memset8_async;
+    g_mock_be.memset_d32_async = mock_memset32_async;
+    g_mock_be.stream_sync = mock_stream_sync;
+    g_mock_be.stream_query = mock_stream_query;
+    g_mock_be.ctx_sync = mock_ctx_sync;
+    g_mock_be.stream_add_callback = mock_add_callback;
+    g_mock_be.graph_launch = mock_graph_launch;
+    g_mock_qn = g_mock_issue_n = 0;
+    g_mock_async_calls = g_mock_launch_calls = 0;
+    g_mock_graph_launch_calls = g_mock_graph_node_execs = 0;
+    g_mock_callback_calls = 0;
+    c->be = &g_mock_be;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -851,6 +1077,101 @@ int main(void)
         CHECK_R(kuStreamDestroy(cs));
         CHECK_R(kuMemFree_v2(cA)); CHECK_R(kuMemFree_v2(cB));
         CHECK_R(kuMemFree_v2(cO));
+    }
+
+    /* --- J: queued/deferred mock backend (core optional-hook contract) --- */
+    {
+        CUcontext mctx = NULL; CUmodule mmod = NULL; CUfunction mvec = NULL;
+        CHECK_R(kuCtxCreate_v2(&mctx, 0, dev));
+        mock_install(mctx);                    /* mctx->be -> queued mock backend */
+        CHECK_R(kuModuleLoadData(&mmod, (const void *)&kuda_sim_module_ops));
+        CHECK_R(kuModuleGetFunction(&mvec, mmod, "vec_add"));
+
+        const int N = 256;
+        static float a[256], b[256], out[256], o2[256];
+        for (int i = 0; i < N; i++) { a[i] = (float)(i + 1); b[i] = (float)(2 * i); }
+
+        CUdeviceptr dA = 0, dOut = 0;
+        CHECK_R(kuMemAlloc_v2(&dA, (size_t)N * 4));
+        CHECK_R(kuMemAlloc_v2(&dOut, (size_t)N * 4));
+        CUstream s = NULL; CHECK_R(kuStreamCreate(&s, 0));
+
+        /* J1: async H2D -> launch -> async D2H on one stream stay in order */
+        g_mock_issue_n = 0;
+        CHECK_R(kuMemcpyHtoDAsync_v2(dA, a, (size_t)N * 4, s));
+        { void *pc[4] = { &dA, &dA, &dOut, (int[]){ N } };
+          CHECK_R(launch1d_on(mvec, s, N, 128, pc)); }
+        CHECK_R(kuMemcpyDtoHAsync_v2(out, dOut, (size_t)N * 4, s));
+        CHECK(g_mock_async_calls == 2);        /* async hooks used, not the sync fallback */
+        CHECK(g_mock_issue_n == 3 &&
+              g_mock_issue[0] == MOCK_OP_H2D &&
+              g_mock_issue[1] == MOCK_OP_LAUNCH &&
+              g_mock_issue[2] == MOCK_OP_D2H);  /* issued in program order */
+        CHECK(kuStreamQuery(s) == KUDA_ERROR_NOT_READY);  /* work still queued */
+        CHECK_R(kuStreamSynchronize(s));
+        CHECK(g_mock_qn == 0);
+        CHECK(kuStreamQuery(s) == KUDA_SUCCESS);
+        int j1ok = 1;
+        for (int i = 0; i < N; i++) if (!closef(out[i], 2.0f * a[i], 1e-4f)) { j1ok = 0; break; }
+        CHECK(j1ok);   /* D2H drained after the launch -> correct, not stale */
+
+        /* J2: an instantiated graph is submitted whole via graph_launch, not node-by-node */
+        g_mock_issue_n = 0;
+        CUdeviceptr dB = 0, dO1 = 0, dO2 = 0;
+        CHECK_R(kuMemAlloc_v2(&dB, (size_t)N * 4));
+        CHECK_R(kuMemAlloc_v2(&dO1, (size_t)N * 4));
+        CHECK_R(kuMemAlloc_v2(&dO2, (size_t)N * 4));
+        CHECK_R(kuMemcpyHtoD_v2(dA, a, (size_t)N * 4));   /* sync: drains, uploads */
+        CHECK_R(kuMemcpyHtoD_v2(dB, b, (size_t)N * 4));
+        CUgraph cg2 = NULL; CUstream cs2 = NULL;
+        CHECK_R(kuGraphCreate(&cg2, 0));
+        CHECK_R(kuStreamCreate(&cs2, 0));
+        CHECK_R(kuStreamBeginCapture(cs2, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+        { void *p1[4] = { &dA, &dA, &dO1, (int[]){ N } };
+          CHECK_R(launch1d_on(mvec, cs2, N, 128, p1)); }   /* O1 = A + A */
+        { void *p2[4] = { &dO1, &dB, &dO2, (int[]){ N } };
+          CHECK_R(launch1d_on(mvec, cs2, N, 128, p2)); }   /* O2 = O1 + B */
+        CHECK_R(kuStreamEndCapture(cs2, &cg2));
+        CUgraphExec ce2 = NULL;
+        CHECK_R(kuGraphInstantiate(&ce2, cg2, 0));
+        CHECK_R(kuMemsetD8_v2(dO2, 0, (size_t)N * 4));      /* clear: replay must refill */
+        int launch_before = g_mock_launch_calls;
+        CHECK_R(kuGraphLaunch(ce2, cs2));
+        CHECK(g_mock_graph_launch_calls == 1);              /* whole-graph hook fired */
+        CHECK(g_mock_launch_calls == launch_before);        /* NOT replayed via be->launch */
+        CHECK_R(kuStreamSynchronize(cs2));                  /* drains the batch */
+        CHECK(g_mock_graph_node_execs == 2);               /* both nodes ran once */
+        CHECK_R(kuMemcpyDtoH_v2(o2, dO2, (size_t)N * 4));
+        int j2ok = 1;
+        for (int i = 0; i < N; i++) if (!closef(o2[i], 2.0f * a[i] + b[i], 1e-4f)) { j2ok = 0; break; }
+        CHECK(j2ok);
+        CHECK_R(kuGraphExecDestroy(ce2));
+        CHECK_R(kuGraphDestroy(cg2));
+        CHECK_R(kuStreamDestroy(cs2));
+
+        /* J3: stream_add_callback is delegated and fires after queued work */
+        g_mock_issue_n = 0;
+        CUdeviceptr dBuf = 0;
+        CHECK_R(kuMemAlloc_v2(&dBuf, 64));
+        CHECK_R(kuMemsetD8_v2(dBuf, 0, 64));               /* sync clear (drains) */
+        g_mock_cb_seen = -1;
+        int ac_before = g_mock_async_calls;
+        CHECK_R(kuMemsetD8Async(dBuf, 7, 64, s));          /* deferred fill */
+        CHECK(g_mock_async_calls == ac_before + 1);
+        CHECK_R(kuStreamAddCallback(s, mock_obs_cb, (void *)(uintptr_t)dBuf, 0));
+        CHECK(g_mock_cb_seen == -1);                       /* not run inline: queued */
+        CHECK_R(kuStreamSynchronize(s));
+        CHECK(g_mock_callback_calls == 1);
+        CHECK(g_mock_cb_seen == 7);                        /* saw post-memset value */
+
+        /* teardown of the mock context */
+        CHECK_R(kuMemFree_v2(dA)); CHECK_R(kuMemFree_v2(dOut));
+        CHECK_R(kuMemFree_v2(dB)); CHECK_R(kuMemFree_v2(dO1));
+        CHECK_R(kuMemFree_v2(dO2)); CHECK_R(kuMemFree_v2(dBuf));
+        CHECK_R(kuStreamDestroy(s));
+        CHECK_R(kuModuleUnload(mmod));
+        kuCtxSetCurrent(ctx);
+        CHECK_R(kuCtxDestroy_v2(mctx));
     }
 
     /* --- G: teardown ------------------------------------------------------ */
