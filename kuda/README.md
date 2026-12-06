@@ -17,8 +17,9 @@ explicitly (`kuGraphAddKernelNode`) or by stream capture
 topological order and replayed (`kuGraphInstantiate`/`kuGraphLaunch`); and a
 companion **libkublas** cuBLAS-compatible thin shell over a general
 column-major `gemm_ex` kernel (`cublasSgemm`, `cublasSgemv`,
-`cublasGemmEx`, FP32). The cubin loader, QMD builder and API dispatch are
-fully functional without a GPU.
+`cublasGemmEx`, and the batched `cublasSgemmBatched` /
+`cublasSgemmStridedBatched`, all FP32, host pointer mode). The cubin loader,
+QMD builder and API dispatch are fully functional without a GPU.
 
 Not implemented: PTX JIT (compile offline with `nvcc -cubin`),
 arrays/textures, graphics interop, unified memory, IPC. Graph support is
@@ -35,12 +36,49 @@ per-thread) and the library is not thread-safe.
 
 The machine-independent core (`libs/kuda/src`) links against each machine's
 `libkudabsp` through a few weak symbols (`kuda_backend_bsp`,
-`kuda_sim_module_ops`, `kuda_sim_device_attr`, `kuda_sim_arch_ok`). The
-backend struct is extended tail-first with optional hooks; a `NULL` hook
-means the core falls back to a correct synchronous path. For example the
-CPU sim leaves `graph_launch` unset so the core replays an instantiated
-graph node-by-node through `launch()`, and a real GPU BSP can later set it
-to submit the whole batch.
+`kuda_sim_module_ops`, `kuda_sim_device_attr`, `kuda_sim_arch_ok`) and reaches
+the device only through the `struct kuda_backend` returned by the BSP (held per
+context as `ctx->be`). `internal.h` is the single source of truth for the
+table below.
+
+**Mandatory hooks** — the core calls these unconditionally, so a real GPU BSP
+must supply every one: `probe`, `device_name` / `device_attr` /
+`device_total_mem`, `ctx_create` / `ctx_destroy` / `ctx_sync`,
+`module_load_image` / `module_load` / `module_unload`, `mem_alloc` /
+`mem_free` / `mem_info`, the synchronous `memcpy_h2d` / `memcpy_d2h` /
+`memcpy_d2d` and `memset_d8` / `memset_d32`, `launch`, and the
+stream/event lifecycle (`stream_create` / `stream_destroy` / `stream_sync` /
+`stream_query` / `stream_wait_event`, `event_*`).
+
+**Optional tail hooks** — appended at the end of the struct and `NULL`-checked,
+so a backend that runs every operation inline (the CPU sim, and any BSP that
+does not yet batch) may leave them unset and the core falls back to a correct
+ordered path. A BSP that *queues* work must override them:
+
+| Hook | If `NULL`, the core … | A queueing GPU BSP sets it to … |
+|---|---|---|
+| `memcpy_h2d/d2h/d2d_async` | call the synchronous copy | keep the copy stream-ordered against queued launches |
+| `memset_d8/d32_async` | call the synchronous memset | same ordering guarantee |
+| `stream_add_callback` | run the callback inline | run it once the stream's queued work completes |
+| `graph_launch` | replay the frozen topological order node-by-node through `launch()` | submit the whole instantiated graph as one batch (a GPU channel / deferred submit) |
+
+Design notes for BSP authors:
+
+- `stream_sync` / `ctx_sync` (mandatory) are the implicit ordering points; a
+  queueing backend must flush pending work there, and `stream_query` must
+  report `KUDA_ERROR_NOT_READY` while work is still outstanding.
+- The async-copy, callback and graph hooks are all *stream*-tagged; the core
+  hands the `CUstream` through so a multi-channel backend can order per stream
+  (`s == NULL` is the context's default stream).
+- Extend the struct only tail-first and keep the designated-initializer form:
+  existing BSPs then leave new pointers `NULL` and keep linking unchanged.
+
+The optional-hook contract is verified without hardware by `kudatest` group J,
+which installs a mock backend (a copy of the sim with exactly these hooks
+overridden by a FIFO queue) and asserts the core routes `*Async` to the
+`*_async` hooks, submits a graph whole via `graph_launch` rather than
+node-by-node, delegates and orders `stream_add_callback`, and treats a
+synchronous op / `synchronize` as an ordering point.
 
 ## Host testing (CPU sim)
 
@@ -49,15 +87,16 @@ every launch synchronously, so the full stack is testable on a Mac/Linux host
 with no GPU or model file.
 
 ```bash
-cd tests && make check   # kudatest: 366 differential checks against a CPU oracle
+cd tests && make check   # kudatest: 514 differential checks against a CPU oracle
 ```
 
 `tests/kudatest.c` covers init/device/context, the cubin + sim module-load
 paths, memory, the async copy family, the operator library, the libkublas
-thin shell and CUDA Graphs (explicit DAG + stream capture). The
-`projects/llm` engine additionally wires libkublas and graph capture into its
-real FP32 projection path (env `LLM_KUBLAS`), validated end-to-end by
-`projects/llm/scripts/run_kublas_e2e.sh`.
+thin shell (single, batched and strided-batched), CUDA Graphs (explicit DAG +
+stream capture) and, via a mock queued backend, the core's optional-hook
+contract (group J). The `projects/llm` engine additionally wires libkublas and
+graph capture into its real FP32 projection path (env `LLM_KUBLAS`), validated
+end-to-end by `projects/llm/scripts/run_kublas_e2e.sh`.
 
 | Directory | Content |
 |---|---|
